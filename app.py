@@ -40,18 +40,25 @@ def convert_jam_ke_waktu(jam_str):
         return jam_str
     
 def extract_schedule(text):
+    # 1. Pisahkan Header dan Tabel Bawah
     parts = text.split("Jadwal Kuliah")
     
     if len(parts) > 1:
         top_section = parts[0]      
         bottom_section = parts[1]   
     else:
-        top_section = text
+        top_section = "" # Jika tidak ada pemisah, asumsikan semuanya adalah jadwal
         bottom_section = text
 
+    # 2. Ambil Info Mahasiswa
     nama = re.search(r"NAMA\s*:\s*([A-Z\s.,]+)", top_section)
     nim = re.search(r"NIM\s*-\s*KELAS\s*:\s*(\d+)", top_section)
     
+    # Fallback pencarian nama jika format header beda
+    if not nama:
+        # Coba cari pola baris NAMA tanpa "NAMA :"
+        nama = re.search(r"\n([A-Z\s.,]+)\nSemester", top_section, re.IGNORECASE)
+
     nama_clean = nama.group(1).strip().title() if nama else "Mahasiswa UM"
     
     student_info = {
@@ -59,29 +66,47 @@ def extract_schedule(text):
         "nim": nim.group(1).strip() if nim else "-",
     }
 
+    # 3. Mapping Kode MK -> Nama MK (Dari tabel atas/Rencana Studi)
     mk_map = {}
-    
-    raw_top_matches = re.findall(r"([A-Z]{3,4}\d+)\s+([^\n\d]+)", top_section)
+    # Regex ini mencari baris: KODE [spasi] NAMA MATKUL [spasi] ANGKA(SKS)
+    raw_top_matches = re.findall(r"([A-Z]{3,4}\d+)\s+(.+?)(?=\s+\d)", top_section)
 
     for code, raw_name in raw_top_matches:
         clean_name = re.sub(r'\s+', ' ', raw_name).strip()
-        clean_name = re.sub(r'\s+[A-Z0-9]{1,3}$', '', clean_name)
-        
-        if len(clean_name) > 3:
-            mk_map[code] = clean_name
+        # Bersihkan kode offering jika nyangkut di tabel atas (misal: "Aljabar A")
+        clean_name = re.sub(r'\s+[A-Z0-9]{1,4}$', '', clean_name).strip()
+        mk_map[code] = clean_name
 
-    anchor_pattern = r"([A-Z]{3,4}\d+).*?(Senin|Selasa|Rabu|Kamis|Jumat|Sabtu|Minggu).*?(\d+\s*-\s*\d+).*?([A-Z]\d{1,2}[.-]\d{3})"
+    # 4. Parsing Jadwal (Tabel Bawah)
+    # Ini bagian paling penting. Kita ambil teks di antara KODE dan HARI.
+    anchor_pattern = r"([A-Z]{3,4}\d+)(.*?)(Senin|Selasa|Rabu|Kamis|Jumat|Sabtu|Minggu).*?(\d+\s*-\s*\d+).*?([A-Z]\d{1,2}[.-]\d{3})"
     
     final_rows = []
     
     for match in re.finditer(anchor_pattern, bottom_section, re.IGNORECASE | re.DOTALL):
         code = match.group(1)
-        hari = match.group(2)
-        jam_raw = match.group(3).replace(" ", "") 
-        ruang = match.group(4)
+        raw_middle = match.group(2).strip() # Isinya: "Nama Matkul + Kode Offering"
+        hari = match.group(3)
+        jam_raw = match.group(4).replace(" ", "") 
+        ruang = match.group(5)
         
-        mk_name = mk_map.get(code, f"MK {code}")
-        
+        # LOGIKA PENENTUAN NAMA (DIPERBAIKI)
+        if code in mk_map:
+            # Jika ada di tabel atas, pakai itu (biasanya lebih bersih)
+            mk_name = mk_map[code]
+        else:
+            # Jika tidak ada di tabel atas, proses raw_middle
+            clean_raw = re.sub(r'\s+', ' ', raw_middle)
+            
+            # HAPUS KODE OFFERING di Akhir Kalimat
+            # Mengubah {1,3} menjadi {1,5} agar "09HB" (4 chars) ikut terhapus
+            # Regex: Hapus spasi + 1 s/d 5 karakter alphanumeric di ujung string
+            mk_name = re.sub(r'\s+[A-Z0-9]{1,5}$', '', clean_raw).strip()
+            
+            # Fallback terakhir jika regex menghapus semua nama
+            if len(mk_name) < 3: 
+                mk_name = clean_raw
+
         try:
             waktu_real = convert_jam_ke_waktu(jam_raw)
         except:
@@ -109,16 +134,18 @@ def extract_schedule(text):
         return student_info, df
     else:
         return student_info, pd.DataFrame()
+    
 def parse_time_to_float(time_str):
+    if not time_str: return 0.0
     try:
-        t = time_str.strip().replace(":", ".")
+        # Ganti titik dua (:) jadi titik (.) untuk jaga-jaga
+        t = str(time_str).strip().replace(":", ".")
         parts = t.split(".")
         hour = int(parts[0])
         minute = int(parts[1]) if len(parts) > 1 else 0
         return hour + (minute / 60.0)
-    except:
+    except (ValueError, IndexError):
         return 0.0
-
 def generate_aesthetic_image(df, info, font_reg="PlusJakartaSans-Regular.ttf", font_bold="PlusJakartaSans-Bold.ttf"):
     IMG_WIDTH = 1200
     HEADER_HEIGHT = 150
@@ -134,7 +161,7 @@ def generate_aesthetic_image(df, info, font_reg="PlusJakartaSans-Regular.ttf", f
     LEFT_MARGIN = 100 
     COL_WIDTH = (IMG_WIDTH - LEFT_MARGIN - 50) / len(DAYS)
 
-    # Warna Palette (Tetap)
+    # Warna Palette
     COLORS = [
         (254, 240, 138), (186, 230, 253), (251, 207, 232), 
         (187, 247, 208), (221, 214, 254), (253, 186, 116)
@@ -143,9 +170,8 @@ def generate_aesthetic_image(df, info, font_reg="PlusJakartaSans-Regular.ttf", f
     img = Image.new("RGB", (int(IMG_WIDTH), int(IMG_HEIGHT)), "white")
     draw = ImageDraw.Draw(img)
 
-    # LOAD FONT (CUSTOM)
+    # LOAD FONT (Fallback ke default jika font file tidak ada)
     try:
-        # Menggunakan parameter font_reg dan font_bold
         font_header = ImageFont.truetype(font_bold, 32)
         font_sub = ImageFont.truetype(font_reg, 20)
         font_day = ImageFont.truetype(font_bold, 18)
@@ -155,7 +181,7 @@ def generate_aesthetic_image(df, info, font_reg="PlusJakartaSans-Regular.ttf", f
     except:
         font_header = font_sub = font_day = font_time = font_block_title = font_block_desc = ImageFont.load_default()
 
-    
+    # --- GAMBAR GRID & JAM ---
     grid_start_y = HEADER_HEIGHT
 
     for h in range(START_HOUR, END_HOUR + 1):
@@ -172,19 +198,40 @@ def generate_aesthetic_image(df, info, font_reg="PlusJakartaSans-Regular.ttf", f
 
     draw.line([IMG_WIDTH - 50, grid_start_y, IMG_WIDTH - 50, grid_start_y + GRID_HEIGHT], fill=(226, 232, 240), width=1)
 
+    # --- GAMBAR BLOK JADWAL ---
     day_map = {d: i for i, d in enumerate(DAYS)}
+    
     for idx, row in df.iterrows():
         hari_raw = row["Hari"].upper().strip()
-        if hari_raw not in day_map: continue
-        col_idx = day_map[hari_raw]
         
-        waktu_str = row["Pukul"]
+        # Cek apakah hari valid
+        if hari_raw not in day_map:
+            print(f"DEBUG: Hari '{hari_raw}' tidak dikenali.") 
+            continue
+            
+        col_idx = day_map[hari_raw]
+        waktu_str = str(row["Pukul"]) # Pastikan jadi string
+        
+        # LOGIKA PARSING WAKTU YANG LEBIH KUAT
         try:
-            start_str, end_str = waktu_str.replace(" ", "").split("-")
+            # Hapus spasi, lalu split berdasarkan "-"
+            parts = waktu_str.replace(" ", "").split("-")
+            if len(parts) != 2:
+                print(f"DEBUG: Format waktu salah '{waktu_str}' untuk {row['Mata Kuliah']}")
+                continue
+                
+            start_str, end_str = parts
             start_float = parse_time_to_float(start_str)
             end_float = parse_time_to_float(end_str)
-        except: continue 
+            
+            # Jika durasi 0 atau negatif, skip
+            if end_float <= start_float: continue
 
+        except Exception as e: 
+            print(f"DEBUG Error parsing waktu: {e}")
+            continue 
+
+        # Koordinat Kotak
         x = LEFT_MARGIN + (col_idx * COL_WIDTH) + 2
         box_width = COL_WIDTH - 4
         y_top = grid_start_y + (start_float - START_HOUR) * PX_PER_HOUR
@@ -193,17 +240,32 @@ def generate_aesthetic_image(df, info, font_reg="PlusJakartaSans-Regular.ttf", f
         
         color = COLORS[idx % len(COLORS)]
         
+        # Gambar Kotak
         if hasattr(draw, "rounded_rectangle"):
             draw.rounded_rectangle([x, y_top, x + box_width, y_top + box_height], radius=10, fill=color)
         else:
             draw.rectangle([x, y_top, x + box_width, y_top + box_height], fill=color)
         
+        # Gambar Teks (Matkul)
         mk_name = row["Mata Kuliah"]
-        if len(mk_name) > 25: mk_name = mk_name[:22] + "..."
         
-        draw.text((x + 10, y_top + 10), mk_name, font=font_block_title, fill=(50, 50, 50))
+        # Logic wrap text sederhana (biar tidak kepotong jelek)
+        limit_char = 20
+        if len(mk_name) > limit_char:
+            split_idx = mk_name.rfind(" ", 0, limit_char)
+            if split_idx == -1: split_idx = limit_char
+            line1 = mk_name[:split_idx]
+            line2 = mk_name[split_idx:].strip()
+            draw.text((x + 10, y_top + 10), line1, font=font_block_title, fill=(50, 50, 50))
+            draw.text((x + 10, y_top + 28), line2, font=font_block_title, fill=(50, 50, 50))
+            offset_desc = 48
+        else:
+            draw.text((x + 10, y_top + 10), mk_name, font=font_block_title, fill=(50, 50, 50))
+            offset_desc = 30
+            
+        # Info Tambahan
         info_txt = f"{waktu_str}\n{row['Ruang']}"
-        draw.text((x + 10, y_top + 35), info_txt, font=font_block_desc, fill=(80, 80, 80))
+        draw.text((x + 10, y_top + offset_desc), info_txt, font=font_block_desc, fill=(80, 80, 80))
 
     return img
 
@@ -213,6 +275,12 @@ st.title("KRS to Jadwal UM")
 st.markdown("""
 <style>
     .stAlert { border-radius: 10px; }
+    /* Biar tombolnya agak menonjol */
+    .stButton button {
+        width: 100%;
+        border-radius: 8px;
+        font-weight: bold;
+    }
 </style>
 """, unsafe_allow_html=True)
 
@@ -230,30 +298,46 @@ if uploaded_file:
         if not df.empty:
             st.success(f"Berhasil memproses jadwal untuk: **{info['nama']}**")
             
-            # Tampilkan Tabel Interaktif
+            # --- TABEL EDITOR ---
+            st.info("👇 Kamu bisa ubah Nama Matkul, Jam, atau Ruang di tabel ini.")
             edited_df = st.data_editor(
                 df[['Hari', 'Pukul', 'Mata Kuliah', 'Ruang']], 
                 use_container_width=True,
                 hide_index=True,
-                num_rows="dynamic" # Opsional: User bisa tambah/hapus baris
+                num_rows="dynamic",
+                key="editor_jadwal" # Penting: Key agar state tidak reset
             )
             
+            # --- TOMBOL GENERATE ULANG ---
+            # Sebenarnya edit tabel otomatis update, tapi tombol ini memaksa script rerun
+            # berguna untuk memastikan fokus lepas dari tabel dan gambar ter-refresh.
+            if st.button("Update Gambar"):
+                st.rerun()
+
             st.write("---")
             st.subheader("Preview Gambar")
             
-            # Generate Gambar
-            img = generate_aesthetic_image(df, info)
-            st.image(img, caption="Jadwal", use_container_width=True)
+            # --- GENERATE GAMBAR ---
+            # Kita gunakan st.spinner biar terlihat ada proses loading
+            with st.spinner("Sabar.."):
+                img = generate_aesthetic_image(edited_df, info)
+                
+            st.image(img, caption="Preview Jadwal", use_container_width=True)
             
-            # Tombol Download
+            # --- TOMBOL DOWNLOAD ---
             buf = io.BytesIO()
             img.save(buf, format="PNG")
-            st.download_button(
-                label="Download Jadwal (.PNG)",
-                data=buf.getvalue(),
-                file_name=f"Jadwal_Kuliah_{info['nama'].replace(' ', '_')}.png",
-                mime="image/png",
-                type="primary"
-            )
+            
+            col1, col2 = st.columns([1, 2])
+            with col1:
+                st.download_button(
+                    label="Download (.PNG)",
+                    data=buf.getvalue(),
+                    file_name=f"Jadwal_Kuliah_{info['nama'].replace(' ', '_')}.png",
+                    mime="image/png",
+                    type="primary",
+                    use_container_width=True
+                )
+            
         else:
             st.error("Gagal mendeteksi jadwal. Pastikan format PDF KRS sesuai standar UM.")
